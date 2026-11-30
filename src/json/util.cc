@@ -73,6 +73,22 @@ size_t jsonutil_double_to_string(const double val, char *double_to_string_buf, s
     // It's safe to write a double value into double_to_string_buf, because the converted string will
     // never exceed length of 1024.
     ValkeyModule_Assert(len == BUF_SIZE_DOUBLE_JSON);
+    // A whole number below 10^15 prints under "%.17g" as its plain digits, which is much cheaper to
+    // produce directly. Zero is left to snprintf because of "-0".
+    if (val > -1e15 && val < 1e15 && val != 0) {
+        long long ll = static_cast<long long>(val);
+        if (static_cast<double>(ll) == val) {
+            char tmp[24];
+            char *p = tmp + sizeof(tmp);
+            unsigned long long u = ll < 0 ? 0ULL - static_cast<unsigned long long>(ll) : static_cast<unsigned long long>(ll);
+            do { *--p = static_cast<char>('0' + u % 10); u /= 10; } while (u != 0);
+            if (ll < 0) *--p = '-';
+            size_t n = tmp + sizeof(tmp) - p;
+            memcpy(double_to_string_buf, p, n);
+            double_to_string_buf[n] = '\0';
+            return n;
+        }
+    }
     return snprintf(double_to_string_buf, len, "%.17g", val);
 }
 

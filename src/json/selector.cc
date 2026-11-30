@@ -605,7 +605,65 @@ void Lexer::unescape(const std::string_view &input, jsn::stringstream &ss) {
 JsonUtilCode Selector::getValues(JValue &root, const char *path) {
     JsonUtilCode rc = init(root, path, READ);
     if (rc != JSONUTIL_SUCCESS) return rc;
+    if (current_depth == 0 && evalPlainDottedPath(path)) return JSONUTIL_SUCCESS;
     return eval();
+}
+
+/**
+ * Fast path for the most common kind of read path: an optional "$" or "." followed by plain member
+ * names separated by dots, e.g. "$.address.city", ".a.b", "a.b", "$" or ".". Such a path needs no
+ * tokenizing or backtracking, so walk the document directly. The result is exactly what eval() produces
+ * for the same path: one value, or no value if a member is missing or a parent is not an object.
+ *
+ * @return true if the path was handled. false means the path is anything else and eval() must run.
+ */
+bool Selector::evalPlainDottedPath(const char *path) {
+    auto isNameStart = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
+    auto isNameChar = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    const char *s = path;
+    bool v2 = false;
+    if (*s == '$') {
+        if (!ENABLE_V2_SYNTAX) return false;
+        v2 = true;
+        s++;
+        if (*s != '\0' && *s != '.') return false;
+    }
+    // Validate the whole path first, so that nothing is changed if we have to fall back.
+    const char *q = s;
+    if (*q == '.' && *(q+1) == '\0' && !v2) {
+        q++;  // "." is the legacy root
+    } else {
+        if (*q != '.' && *q != '\0' && !v2) {
+            // legacy path without the leading dot, e.g. "a.b"
+            if (!isNameStart(*q)) return false;
+            while (isNameChar(*q)) q++;
+        }
+        while (*q == '.') {
+            q++;
+            if (!isNameStart(*q)) return false;
+            while (isNameChar(*q)) q++;
+        }
+    }
+    if (*q != '\0') return false;
+
+    if (v2) isV2Path = true;
+    JValue *n = root;
+    while (*s != '\0') {
+        if (*s == '.') s++;
+        const char *name = s;
+        while (*s != '\0' && *s != '.') s++;
+        if (s == name) break;  // "." alone
+        if (!n->IsObject()) return true;  // no value is selected
+        JValue::MemberIterator it = n->FindMember(std::string_view(name, s - name));
+        if (it == n->MemberEnd()) return true;  // no value is selected
+        n = &it->value;
+        incrPathDepth();
+    }
+    node = n;
+    resultSet.push_back(ValueInfo(n, jsn::string()));
+    return true;
 }
 
 struct pathCompare {
@@ -777,7 +835,15 @@ JsonUtilCode Selector::commit(JValue &new_val) {
             }
         }
 
-        if (rs.size() == 1) {
+        if (rs.size() == 1 && rs[0].second.find('~') == jsn::string::npos) {
+            // The path has no json pointer escapes, so resolving it would lead straight back to the value
+            // the selector already found. Swap it in place instead of parsing and walking the pointer.
+            if (json_is_instrument_enabled_update()) {
+                ValkeyModule_Log(nullptr, "warning", "updating value %p of doc %p at path %s",
+                                static_cast<void *>(rs[0].first), static_cast<void *>(root), rs[0].second.c_str());
+            }
+            rs[0].first->Swap(new_val);
+        } else if (rs.size() == 1) {
             JPointer ptr = JPointer(rs[0].second);
             if (ptr.HasError()) return ptr.error;
             if (json_is_instrument_enabled_update()) {
@@ -899,6 +965,7 @@ JsonUtilCode Selector::commitInsertsOnly(JValue &new_val) {
 JsonUtilCode Selector::init(JValue &root, const char *path, const Mode mode) {
     CHECK_QUERY_STRING_SIZE(path);
     this->mode = mode;
+    trackPath = (mode != READ);
     this->root = &root;
     node = &root;
     nodePath = "";
@@ -1021,10 +1088,9 @@ JsonUtilCode Selector::recursiveSearch(JValue &v, const char *p) {
     // Descend to each child (i.e., recursive descent)
     if (v.IsObject()) {
         for (auto &m : v.GetObject()) {
-            jsn::string path_copy = nodePath;
-            std::ostringstream oss;
-            escape_member_name_for_json_pointer(m.name.GetStringView(), oss);
-            nodePath.append("/").append(oss.str());
+            jsn::string path_copy;
+            if (trackPath) path_copy = nodePath;
+            appendMemberToNodePath(m.name.GetStringView());
             incrPathDepth();
             TRACE("DEBUG", "-> recursiveSearch descend to object member " << m.name.GetStringView()
                 << ", nodePath: " << nodePath << ", currPathDepth: " << currPathDepth << ", maxPathDepth: "
@@ -1032,19 +1098,20 @@ JsonUtilCode Selector::recursiveSearch(JValue &v, const char *p) {
             rc = recursiveSearch(m.value, p);
             decrPathDepth();
             if (isSyntaxError(rc)) return rc;
-            nodePath = path_copy;
+            if (trackPath) nodePath = path_copy;
         }
     } else if (v.IsArray()) {
         for (int64_t i=0; i < v.Size(); i++) {
-            jsn::string path_copy = nodePath;
-            nodePath.append("/").append(std::to_string(i));
+            jsn::string path_copy;
+            if (trackPath) path_copy = nodePath;
+            appendIndexToNodePath(i);
             incrPathDepth();
             TRACE("DEBUG", "-> recursiveSearch descend to array index " << i << ", nodePath: " << nodePath
             << ", currPathDepth: " << currPathDepth << ", maxPathDepth: " << maxPathDepth)
             rc = recursiveSearch(v.GetArray()[i], p);
             decrPathDepth();
             if (isSyntaxError(rc)) return rc;
-            nodePath = path_copy;
+            if (trackPath) nodePath = path_copy;
         }
     }
 
@@ -1346,9 +1413,7 @@ JsonUtilCode Selector::evalObjectMember(const StringViewHelper &member_name, JVa
     State state;
     snapshotState(state);
 
-    std::ostringstream oss;
-    escape_member_name_for_json_pointer(member_name.getView(), oss);
-    nodePath.append("/").append(oss.str());
+    appendMemberToNodePath(member_name.getView());
     TRACE("DEBUG", "evalObjectMember object member " << member_name.getView()
     << ", curr token: " << lex.currToken().type << ", remaining path: " << lex.p << ", nodePath: " << nodePath)
     JsonUtilCode rc =  evalMember(val, lex.p);
@@ -1367,7 +1432,7 @@ JsonUtilCode Selector::evalArrayMember(int64_t idx) {
     State state;
     snapshotState(state);
 
-    nodePath.append("/").append(std::to_string(idx));
+    appendIndexToNodePath(idx);
     TRACE("DEBUG", "evalArrayMember array index " << idx << ", curr token: " << lex.currToken().type
         << ", remaining path: " << lex.p << ", nodePath: " << nodePath)
     JsonUtilCode rc = evalMember(node->GetArray()[idx], lex.p);
@@ -1425,9 +1490,7 @@ JsonUtilCode Selector::traverseToObjectMember(const StringViewHelper &member_nam
         return JSONUTIL_SUCCESS;
     }
 
-    std::ostringstream oss;
-    escape_member_name_for_json_pointer(member_name.getView(), oss);
-    nodePath.append("/").append(oss.str());
+    appendMemberToNodePath(member_name.getView());
     TRACE("DEBUG", "traverseToObjectMember traversed to object member "
     << member_name.getView() << ". remaining path: " << lex.p
     << ", nodePath: " << nodePath)
@@ -1460,7 +1523,7 @@ JsonUtilCode Selector::traverseToArrayIndex(int64_t idx) {
         return JSONUTIL_INDEX_OUT_OF_ARRAY_BOUNDARIES;
     }
 
-    nodePath.append("/").append(std::to_string(idx));
+    appendIndexToNodePath(idx);
     TRACE("DEBUG", "traverseToArrayIndex traversed to array index " << idx << ", nodePath: " << nodePath)
     node = &node->GetArray()[idx];
     incrPathDepth();
@@ -2444,12 +2507,25 @@ void Selector::dedupe() {
     TRACE("DEBUG", "dedupe resultSet size after dedupe: " << resultSet.size());
 }
 
-void Selector::escape_member_name_for_json_pointer(const std::string_view &member_name, std::ostringstream &oss) {
+/**
+ * Append a member name to the current node's json pointer path, escaping '/' as "~1".
+ * Paths are only consumed by writes (set, merge, delete), so reads don't build them.
+ */
+void Selector::appendMemberToNodePath(const std::string_view &member_name) {
+    if (!trackPath) return;
+    nodePath.push_back('/');
     for (char c : member_name) {
         if (c == '/') {
-            oss << "~1";
+            nodePath.append("~1");
         } else {
-            oss << c;
+            nodePath.push_back(c);
         }
     }
+}
+
+void Selector::appendIndexToNodePath(const int64_t idx) {
+    if (!trackPath) return;
+    char buf[24];
+    int n = snprintf(buf, sizeof(buf), "/%lld", static_cast<long long>(idx));
+    nodePath.append(buf, n);
 }

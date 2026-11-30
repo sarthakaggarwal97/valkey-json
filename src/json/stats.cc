@@ -15,7 +15,7 @@ extern "C" {
 LogicalStats logical_stats;  // initialize global variable
 
 // Thread local storage (TLS) key for calculating used memory per thread.
-static pthread_key_t thread_local_mem_counter_key;
+static thread_local int64_t thread_local_mem_counter = 0;
 
 /* JSON statistics struct.
  * Use atomic integers due to possible multi-threading execution of rdb_load and
@@ -60,9 +60,6 @@ static size_t delete_hist[NUM_BUCKETS];
 
 JsonUtilCode jsonstats_init() {
     ValkeyModule_Assert(jsonstats.used_mem == 0);  // Otherwise you'll lose memory accounting
-    // Create thread local key. No need to have destructor hook, as the key is created on stack.
-    if (pthread_key_create(&thread_local_mem_counter_key, nullptr) != 0)
-        return JSONUTIL_FAILED_TO_CREATE_THREAD_SPECIFIC_DATA_KEY;
 
     jsonstats.reset();
     logical_stats.reset();
@@ -75,12 +72,11 @@ JsonUtilCode jsonstats_init() {
 }
 
 int64_t jsonstats_begin_track_mem() {
-    return reinterpret_cast<int64_t>(pthread_getspecific(thread_local_mem_counter_key));
+    return thread_local_mem_counter;
 }
 
 int64_t jsonstats_end_track_mem(const int64_t begin_val) {
-    int64_t end_val = reinterpret_cast<int64_t>(pthread_getspecific(thread_local_mem_counter_key));
-    return end_val - begin_val;
+    return thread_local_mem_counter - begin_val;
 }
 
 void jsonstats_increment_used_mem(size_t delta) {
@@ -88,8 +84,7 @@ void jsonstats_increment_used_mem(size_t delta) {
     jsonstats.used_mem += delta;
 
     // update the thread local counter
-    int64_t curr_val = reinterpret_cast<int64_t>(pthread_getspecific(thread_local_mem_counter_key));
-    pthread_setspecific(thread_local_mem_counter_key, reinterpret_cast<int64_t*>(curr_val + delta));
+    thread_local_mem_counter += delta;
 }
 
 void jsonstats_decrement_used_mem(size_t delta) {
@@ -98,8 +93,7 @@ void jsonstats_decrement_used_mem(size_t delta) {
     jsonstats.used_mem -= delta;
 
     // update the thread local counter
-    int64_t curr_val = reinterpret_cast<int64_t>(pthread_getspecific(thread_local_mem_counter_key));
-    pthread_setspecific(thread_local_mem_counter_key, reinterpret_cast<int64_t*>(curr_val - delta));
+    thread_local_mem_counter -= delta;
 }
 
 unsigned long long jsonstats_get_used_mem() {

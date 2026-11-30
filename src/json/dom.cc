@@ -402,6 +402,10 @@ JsonUtilCode dom_get_value_as_str(JDocument *doc, const char *json_path, const P
     jsn::vector<JValue*> values;
     selector.getSelectedValues(values);
 
+    // Fetching the whole document: its memory size is a good estimate of the output size, so make
+    // room once instead of growing the buffer several times.
+    if (values.size() == 1 && values[0] == &doc->GetJValue()) oss.Reserve(dom_get_doc_size(doc));
+
     // If legacy path, return either the first value, or NONEXISTENT error if no value is found.
     if (selector.isLegacyJsonPathSyntax()) {
         if (values.empty()) {

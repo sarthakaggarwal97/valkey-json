@@ -148,8 +148,15 @@ struct KeyTable_Layout {
     // Interrogate existing layout
     //
     size_t getRefCount() const { return refCount; }
-    size_t getLength() const;
-    const char *getText() const;
+    size_t getLength() const {
+        // Length is stored in little-endian format
+        size_t len = static_cast<uint8_t>(bytes[0]);
+        for (size_t i = 1; i <= lengthBytes; ++i) {
+            len |= static_cast<size_t>(static_cast<uint8_t>(bytes[i])) << (i * 8);
+        }
+        return len;
+    }
+    const char *getText() const { return bytes + lengthBytes + 1; }
     bool IsStuck() const;
     bool getNoescape() const { return noescapeFlag != 0; }
     enum { POISON_VALUE = 0xdeadbeeffeedfeadull };
@@ -231,6 +238,8 @@ struct KeyTable_Handle {
     void Swap(KeyTable_Handle& rhs) {
         theHandle.swap(rhs.theHandle);
     }
+    // Drop a handle that KeyTable::findHandle returned. It never held a reference.
+    void Forget() { theHandle.clear(); }
 
  private:
     friend struct KeyTable;
@@ -279,6 +288,12 @@ struct KeyTable {
         return makeHandle(s.data(), s.length(), noescape);
     }
 
+    //
+    // Find the handle of a string that is already in the table, without taking a reference.
+    // Returns an empty handle if the string isn't present. The result may only be compared
+    // against other handles and must be released with Forget(), never with destroyHandle().
+    //
+    KeyTable_Handle findHandle(const char *ptr, size_t len);
     KeyTable_Handle clone(const KeyTable_Handle& rhs);
     //
     // Destroy a handle

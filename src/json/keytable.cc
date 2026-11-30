@@ -47,6 +47,26 @@ extern "C" {
 // non-constant so unit tests can control it
 size_t MAX_FAST_TABLE_SIZE = PtrWithMetaData<KeyTable_Layout>::METADATA_MASK + 1;
 
+//
+// Shard lock. The critical sections are a few instructions long and almost never contended, so a
+// spin lock is cheaper than a pthread mutex (two library calls per member name).
+//
+struct KeyTable_SpinLock {
+    std::atomic<bool> locked{false};
+    void lock() {
+        while (locked.exchange(true, std::memory_order_acquire)) {
+            while (locked.load(std::memory_order_relaxed)) {
+#if defined(__aarch64__)
+                __asm__ __volatile__("yield");
+#elif defined(__x86_64__)
+                __builtin_ia32_pause();
+#endif
+            }
+        }
+    }
+    void unlock() { locked.store(false, std::memory_order_release); }
+};
+
 struct KeyTable_Shard {
     typedef PtrWithMetaData<KeyTable_Layout> EntryType;
     size_t capacity;                        // Number of entries in table
@@ -55,7 +75,7 @@ struct KeyTable_Shard {
     size_t handles;                         // number of handles outstanding
     size_t maxSearch;                       // Max length of a search, since last read
     EntryType *entries;                     // Array of String Entries
-    std::mutex mutex;                       // lock for this shard, mutable for "validate"
+    KeyTable_SpinLock mutex;                // lock for this shard, mutable for "validate"
     uint32_t rehashes;                      // number of rehashes, since last read
     static constexpr size_t MIN_TABLE_SIZE = 4;
 
@@ -114,11 +134,32 @@ struct KeyTable_Shard {
 
     float loadFactor() { return float(size) / float(capacity); }
 
+    //
+    // Look a string up without taking a reference. The result is only good for comparing against
+    // handles the caller already holds, it must never be dereferenced or destroyed.
+    //
+    KeyTable_Layout *find(size_t hsh, const char *ptr, size_t len) {
+        std::scoped_lock lck(mutex);
+        size_t ix = hashIndex(hsh);
+        size_t metadata = hsh & EntryType::METADATA_MASK;
+        for (size_t searches = 0; searches < capacity; ++searches) {
+            EntryType &entry = entries[ix];
+            if (!entry) return nullptr;
+            if (entry.getMetaData() == metadata &&
+                len == entry->getLength() &&
+                0 == std::memcmp(ptr, entry->getText(), len)) {
+                return &*entry;
+            }
+            if (++ix >= capacity) ix = 0;
+        }
+        return nullptr;
+    }
+
     size_t hashIndex(size_t hash) const { return hash % capacity; }
 
     KeyTable_Layout *insert(KeyTable& t, size_t hsh, const char *ptr, size_t len, bool noescape) {
         std::scoped_lock lck(mutex);
-        while (loadFactor() > t.getFactors().maxLoad) {
+        while (float(size) > t.getFactors().maxLoad * float(capacity)) {
             //
             // Oops, table too full, resize it larger.
             //
@@ -310,7 +351,7 @@ struct KeyTable_Shard {
     // Validate all of the entries and the counters. Unit test stuff.
     //
     std::string validate(const KeyTable& t, size_t shardNumber) const {
-        std::scoped_lock lck(const_cast<std::mutex&>(this->mutex));  // Cheat on the mutex
+        std::scoped_lock lck(const_cast<KeyTable_SpinLock&>(this->mutex));  // Cheat on the mutex
         size_t this_refs  = 0;
         size_t this_size  = 0;
         size_t this_bytes = 0;
@@ -363,7 +404,7 @@ struct KeyTable_Shard {
     }
     std::string validate_counts(std::unordered_map<const KeyTable_Layout *, size_t>& counts) const {
         std::string result;
-        std::scoped_lock lck(const_cast<std::mutex&>(this->mutex));  // Cheat on the mutex
+        std::scoped_lock lck(const_cast<KeyTable_SpinLock&>(this->mutex));  // Cheat on the mutex
         for (size_t i = 0; i < capacity; ++i) {
             EntryType e = entries[i];
             if (e) {
@@ -533,8 +574,14 @@ KeyTable_Handle KeyTable::makeHandle(const char *ptr, size_t len, bool noescape)
 /*
  * Clone an existing handle
  */
+KeyTable_Handle KeyTable::findHandle(const char *ptr, size_t len) {
+    size_t hsh = hash(ptr, len);
+    KeyTable_Layout *s = shards[shardNumberFromHash(hsh)].find(hsh, ptr, len);
+    return s ? KeyTable_Handle(s, hashcodeFromHash(hsh)) : KeyTable_Handle();
+}
+
 KeyTable_Handle KeyTable::clone(const KeyTable_Handle& h) {
-    size_t hsh = hash(h.GetString(), h.GetStringLength());
+    size_t hsh = h->getOriginalHash();
     size_t shardNum = shardNumberFromHash(hsh);
     KeyTable_Layout *s = shards[shardNum].clone(*this, h);
     return KeyTable_Handle(s, hashcodeFromHash(hsh));
@@ -548,9 +595,8 @@ KeyTable_Handle KeyTable::clone(const KeyTable_Handle& h) {
  */
 void KeyTable::destroyHandle(KeyTable_Handle& h) {
     if (!h) return;  // Empty
-    size_t hsh = hash(h.GetString(), h.GetStringLength());
     KEYTABLE_ASSERT(!h->isPoisoned());
-    KEYTABLE_ASSERT(hsh == h->getOriginalHash());
+    size_t hsh = h->getOriginalHash();
     size_t shardNum = shardNumberFromHash(hsh);
     shards[shardNum].destroyHandle(*this, h, hsh);
 }
@@ -613,19 +659,6 @@ size_t KeyTable_Layout::decrRefCount() const {
     KEYTABLE_ASSERT(refCount > 0);
     if (!IsStuck()) refCount--;
     return refCount;
-}
-
-size_t KeyTable_Layout::getLength() const {
-    // Length is stored in little-endian format
-    size_t len = 0;
-    for (size_t i = 0; i <= lengthBytes; ++i) {
-        len |= *reinterpret_cast<const uint8_t *>(bytes+i) << (i * 8);
-    }
-    return len;
-}
-
-const char *KeyTable_Layout::getText() const {
-    return bytes + lengthBytes + 1;
 }
 
 KeyTable_Layout *KeyTable_Layout::makeLayout(void *(*malloc)(size_t), const char *ptr, size_t len,

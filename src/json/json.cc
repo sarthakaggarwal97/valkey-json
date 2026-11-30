@@ -450,9 +450,27 @@ STATIC JsonUtilCode parseNumIncrOrMultByCmdArgs(ValkeyModuleString **argv, const
     *key = argv[1];
     *path = ValkeyModule_StringPtrLen(argv[2], nullptr);
 
-    JParser parser;
     size_t arg_length;
     const char *arg = ValkeyModule_StringPtrLen(argv[3], &arg_length);
+    // A plain integer (the usual argument) doesn't need the JSON parser: "0", or an optional minus sign
+    // followed by up to 18 digits that don't start with zero.
+    {
+        const char *d = arg;
+        size_t n = arg_length;
+        bool neg = (n > 1 && *d == '-');
+        if (neg) { d++; n--; }
+        if (n >= 1 && n <= 18 && ((*d >= '1' && *d <= '9') || (n == 1 && *d == '0' && !neg))) {
+            int64_t v = 0;
+            size_t i = 0;
+            for (; i < n && d[i] >= '0' && d[i] <= '9'; i++) v = v * 10 + (d[i] - '0');
+            if (i == n) {
+                jvalue->SetInt64(neg ? -v : v);
+                *jvalue_size = sizeof(JValue);
+                return JSONUTIL_SUCCESS;
+            }
+        }
+    }
+    JParser parser;
     if (parser.Parse(arg, arg_length).HasParseError() || !parser.GetJValue().IsNumber()) {
         return JSONUTIL_VALUE_NOT_NUMBER;
     }
@@ -2634,16 +2652,30 @@ int registerModuleConfigs(ValkeyModuleCtx *ctx) {
 }
 
 /*
- * The hash function is FNV-1a (See https://en.wikipedia.org/wiki/Fowler%E2%80%93Noll%E2%80%93Vo_hash_function)
- * We are looking for a 38-bit hash function. As recommended, we use the 64-bit FNV-1a constants and then
- * use XOR-folding to reduce the hash to 38 bits (as well as improving the randomness of the low order bit)
+ * The hash function for member names. We are looking for a 38-bit hash function, so the 64-bit result is
+ * XOR-folded to reduce the hash to 38 bits (as well as improving the randomness of the low order bit)
  */
+static inline uint64_t hash_mix(uint64_t a, uint64_t b) {
+    __uint128_t r = static_cast<__uint128_t>(a) * b;
+    return static_cast<uint64_t>(r) ^ static_cast<uint64_t>(r >> 64);
+}
+
+// Hash eight bytes per step (multiply and fold), instead of one byte per step.
 size_t hash_function(const char *text, size_t length) {
-    const unsigned char *t = reinterpret_cast<const unsigned char *>(text);
-    size_t hsh = 14695981039346656037ull;
-    for (size_t i = 0; i < length; ++i) {
-        hsh = (hsh ^ t[i]) * 1099511628211ull;
+    size_t hsh = 0x9E3779B97F4A7C15ull ^ length;
+    while (length >= 8) {
+        uint64_t w;
+        memcpy(&w, text, 8);
+        hsh = hash_mix(hsh ^ w, 0xA0761D6478BD642Full);
+        text += 8;
+        length -= 8;
     }
+    if (length > 0) {
+        uint64_t w = 0;
+        memcpy(&w, text, length);
+        hsh = hash_mix(hsh ^ w, 0xE7037ED1A0B428DBull);
+    }
+    hsh = hash_mix(hsh, 0x8EBC6AF09C88C6E3ull);
     //
     // Now reduce to 38-bits
     //

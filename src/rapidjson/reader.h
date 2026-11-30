@@ -536,6 +536,12 @@ template<> inline void SkipWhitespace(EncodedInputStream<UTF8<>, MemoryStream>& 
     \tparam TargetEncoding Encoding of the parse output.
     \tparam StackAllocator Allocator type for stack.
 */
+namespace internal {
+//! Is the whole input one piece of memory that the reader can point into?
+template<typename Stream> struct IsContiguousInput { enum { Value = 0 }; };
+template<> struct IsContiguousInput<EncodedInputStream<UTF8<>, MemoryStream> > { enum { Value = 1 }; };
+} // namespace internal
+
 template <typename SourceEncoding, typename TargetEncoding, typename StackAllocator = CrtAllocator>
 class GenericReader {
 public:
@@ -1503,14 +1509,47 @@ private:
         RAPIDJSON_FORCEINLINE Ch Take() { return Base::TakePush(); }
     };
 
+    //
+    // Number stream for input that sits in one piece of memory. The text of the number is the span
+    // of input that was consumed, so nothing has to be copied aside while scanning it. The read
+    // position is kept in a local and written back when the stream goes away.
+    //
+    template<typename InputStream>
+    class ContiguousNumberStream {
+    public:
+        typedef typename InputStream::Ch Ch;
+
+        ContiguousNumberStream(GenericReader&, InputStream& s) :
+            ms(s.is_), p(s.is_.src_), end(s.is_.end_), begin(s.is_.src_) {}
+        ~ContiguousNumberStream() { ms.src_ = p; }
+
+        RAPIDJSON_FORCEINLINE Ch Peek() const { return RAPIDJSON_UNLIKELY(p == end) ? '\0' : *p; }
+        RAPIDJSON_FORCEINLINE Ch Take() { return RAPIDJSON_UNLIKELY(p == end) ? '\0' : *p++; }
+        RAPIDJSON_FORCEINLINE Ch TakePush() { return Take(); }
+        size_t Tell() const { return static_cast<size_t>(p - ms.begin_); }
+        size_t Length() const { return static_cast<size_t>(p - begin); }
+        const char* Pop() { return begin; }    // the number's text, not null terminated
+
+    private:
+        ContiguousNumberStream& operator=(const ContiguousNumberStream&);
+
+        MemoryStream& ms;
+        const char* p;
+        const char* end;
+        const char* begin;
+    };
+
     template<unsigned parseFlags, typename InputStream, typename Handler>
     void ParseNumber(InputStream& is, Handler& handler) {
         typedef typename internal::SelectIf<internal::BoolType<(parseFlags & kParseNumbersAsStringsFlag) != 0>, typename TargetEncoding::Ch, char>::Type NumberCharacter;
 
         internal::StreamLocalCopy<InputStream> copy(is);
-        NumberStream<InputStream, NumberCharacter, true,
-            (parseFlags & kParseNumbersAsStringsFlag) != 0 &&
-                (parseFlags & kParseInsituFlag) == 0> s(*this, copy.s);
+        typedef typename internal::SelectIf<internal::BoolType<internal::IsContiguousInput<InputStream>::Value != 0>,
+            ContiguousNumberStream<InputStream>,
+            NumberStream<InputStream, NumberCharacter, true,
+                (parseFlags & kParseNumbersAsStringsFlag) != 0 &&
+                    (parseFlags & kParseInsituFlag) == 0> >::Type NumberStreamType;
+        NumberStreamType s(*this, copy.s);
 
         size_t startOffset = s.Tell();
         double d = 0.0;
@@ -1748,6 +1787,19 @@ private:
                 const typename TargetEncoding::Ch* str = dstStream.Pop();
                 const SizeType length = static_cast<SizeType>(dstStream.Length()) - 1;
                 cont = handler.RawNumber(str, SizeType(length), true);
+            }
+        }
+        else if (internal::IsContiguousInput<InputStream>::Value) {
+            // The number's text is still in the input: hand that to the handler, which copies it.
+            if (useDouble || useNanOrInf) {
+                cont = handler.RawNumber(reinterpret_cast<const typename TargetEncoding::Ch*>(s.Pop()),
+                                         SizeType(s.Length()), true);
+            }
+            else if (use64bit) {
+                cont = minus ? handler.Int64(static_cast<int64_t>(~i64 + 1)) : handler.Uint64(i64);
+            }
+            else {
+                cont = minus ? handler.Int(static_cast<int32_t>(~i + 1)) : handler.Uint(i);
             }
         }
         else {

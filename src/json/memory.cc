@@ -21,7 +21,7 @@ size_t (*memory_allocsize)(void *ptr);
 
 bool memoryTrapsEnabled = false;
 
-static std::atomic<size_t> totalMemoryUsage;
+std::atomic<size_t> totalMemoryUsage;
 
 size_t memory_usage() {
     return totalMemoryUsage;

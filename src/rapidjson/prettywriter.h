@@ -16,6 +16,8 @@
 #define RAPIDJSON_PRETTYWRITER_H_
 
 #include <rapidjson/writer.h>
+#include <type_traits>
+#include <cstring>
 #include "json/json.h"
 
 #ifdef __GNUC__
@@ -293,7 +295,13 @@ public:
     template<typename JValue>
     void FastWrite(JValue &value, size_t *max_depth) {
         *max_depth = 0;
-        FastWrite_internal(value, 0, max_depth);
+        if constexpr (std::is_base_of<StringBuffer, OutputStream>::value) {
+            FastOut out(*Base::os_);
+            FastWrite_buffered(value, 0, max_depth, out);
+            out.flush();
+        } else {
+            FastWrite_internal(value, 0, max_depth);
+        }
     }
 
     PrettyFormatOptions formatOptions_;
@@ -317,6 +325,126 @@ private:
     void DecrDepth() {
         RAPIDJSON_ASSERT(curDepth > 0);
         curDepth--;
+    }
+
+    //
+    // Output cursor for FastWrite_buffered. Writing each character through the string buffer makes
+    // the compiler reload and store the buffer's top pointer for every character (a char store may
+    // alias it). This keeps the write position in a local and only talks to the buffer when it has
+    // to grow.
+    //
+    struct FastOut {
+        OutputStream &os;
+        char *p;
+        char *end;
+        explicit FastOut(OutputStream &o) : os(o) { reload(); }
+        void reload() {
+            p = os.stack_.template End<char>();
+            end = p + (os.stack_.GetCapacity() - os.stack_.GetSize());
+        }
+        // Tell the buffer about the bytes written so far
+        void flush() {
+            char *top = os.stack_.template End<char>();
+            if (p != top) os.stack_.template PushUnsafe<char>(static_cast<size_t>(p - top));
+        }
+        void grow(size_t n) {
+            flush();
+            os.Reserve(n);
+            reload();
+        }
+        RAPIDJSON_FORCEINLINE void need(size_t n) {
+            if (RAPIDJSON_UNLIKELY(static_cast<size_t>(end - p) < n)) grow(n);
+        }
+        RAPIDJSON_FORCEINLINE void put(char c) {
+            need(1);
+            *p++ = c;
+        }
+    };
+
+    void FastWriteString(FastOut &out, const char *ptr, size_t len, bool noescape) {
+        if (noescape) {
+            out.need(len + 2);
+            *out.p++ = '"';
+            std::memcpy(out.p, ptr, len);
+            out.p += len;
+            *out.p++ = '"';
+        } else {
+            // Rare: the string has characters to escape. Let the general writer do it.
+            out.flush();
+            Base::WriteString(ptr, static_cast<SizeType>(len));
+            out.reload();
+        }
+    }
+
+    // Same output as FastWrite_internal, for string buffers.
+    template<typename JValue>
+    void FastWrite_buffered(JValue &value, const size_t level, size_t *max_depth, FastOut &out) {
+        if (level > *max_depth) *max_depth = level;
+
+        bool firstElement;
+        switch (value.GetType()) {
+            case kStringType:
+                FastWriteString(out, value.GetString(), value.GetStringLength(), value.IsNoescape());
+                break;
+            case kNullType:
+                out.need(4);
+                std::memcpy(out.p, "null", 4);
+                out.p += 4;
+                break;
+            case kFalseType:
+                out.need(5);
+                std::memcpy(out.p, "false", 5);
+                out.p += 5;
+                break;
+            case kTrueType:
+                out.need(4);
+                std::memcpy(out.p, "true", 4);
+                out.p += 4;
+                break;
+            case kObjectType:
+                out.put('{');
+                firstElement = true;
+                for (typename JValue::ConstMemberIterator m = value.MemberBegin(); m != value.MemberEnd(); ++m) {
+                    if (!firstElement) {
+                        out.put(',');
+                    } else {
+                        firstElement = false;
+                    }
+                    FastWriteString(out, m->name.GetString(), m->name.GetStringLength(), m->name.IsNoescape());
+                    out.put(':');
+                    FastWrite_buffered(m->value, level + 1, max_depth, out);
+                }
+                out.put('}');
+                break;
+            case kArrayType:
+                out.put('[');
+                firstElement = true;
+                for (typename JValue::ConstValueIterator v = value.Begin(); v != value.End(); ++v) {
+                    if (!firstElement) {
+                        out.put(',');
+                    } else {
+                        firstElement = false;
+                    }
+                    FastWrite_buffered(*v, level + 1, max_depth, out);
+                }
+                out.put(']');
+                break;
+            default:
+                RAPIDJSON_ASSERT(value.GetType() == kNumberType);
+                if (value.IsDouble()) {
+                    size_t len = value.GetDoubleStringLength();
+                    out.need(len);
+                    std::memcpy(out.p, value.GetDoubleString(), len);
+                    out.p += len;
+                } else {
+                    out.need(21);  // longest 64-bit integer, with sign
+                    if (value.IsInt())          out.p = internal::i32toa(value.GetInt(), out.p);
+                    else if (value.IsUint())    out.p = internal::u32toa(value.GetUint(), out.p);
+                    else if (value.IsInt64())   out.p = internal::i64toa(value.GetInt64(), out.p);
+                    else                        out.p = internal::u64toa(value.GetUint64(), out.p);
+                }
+                break;
+        }
     }
 
     template<typename JValue>

@@ -9,7 +9,19 @@ extern "C" {
 #include <./include/valkeymodule.h>
 }
 
+//
+// With memory traps off (the normal case) the allocation functions below talk to the engine's
+// allocator directly and ask for the block size once, instead of going through memory_alloc and
+// memory_allocsize which each look the size up again.
+//
 void *dom_alloc(size_t size) {
+    if (!memory_traps_enabled()) {
+        void *ptr = ValkeyModule_Alloc(size);
+        size_t real_size = ValkeyModule_MallocSize(ptr);
+        totalMemoryUsage += real_size;
+        jsonstats_increment_used_mem(real_size);
+        return ptr;
+    }
     void *ptr = memory_alloc(size);
     // actually allocated size may not be same as the requested size
     size_t real_size = memory_allocsize(ptr);
@@ -18,6 +30,17 @@ void *dom_alloc(size_t size) {
 }
 
 void dom_free(void *ptr) {
+    if (!memory_traps_enabled()) {
+        if (!ptr) {
+            jsonstats_decrement_used_mem(ValkeyModule_MallocSize(ptr));
+            return;
+        }
+        size_t size = ValkeyModule_MallocSize(ptr);
+        totalMemoryUsage -= size;
+        ValkeyModule_Free(ptr);
+        jsonstats_decrement_used_mem(size);
+        return;
+    }
     size_t size = memory_allocsize(ptr);
     memory_free(ptr);
     jsonstats_decrement_used_mem(size);
@@ -32,10 +55,19 @@ void *dom_realloc(void *orig_ptr, size_t new_size) {
     }
     if (orig_ptr == nullptr) return dom_alloc(new_size);
 
-    size_t orig_size = memory_allocsize(orig_ptr);
-    void *new_ptr = memory_realloc(orig_ptr, new_size);
-    // actually allocated size may not be same as the requested size
-    size_t real_new_size = memory_allocsize(new_ptr);
+    size_t orig_size, real_new_size;
+    void *new_ptr;
+    if (!memory_traps_enabled()) {
+        orig_size = ValkeyModule_MallocSize(orig_ptr);
+        new_ptr = ValkeyModule_Realloc(orig_ptr, new_size);
+        real_new_size = ValkeyModule_MallocSize(new_ptr);
+        totalMemoryUsage += real_new_size - orig_size;
+    } else {
+        orig_size = memory_allocsize(orig_ptr);
+        new_ptr = memory_realloc(orig_ptr, new_size);
+        // actually allocated size may not be same as the requested size
+        real_new_size = memory_allocsize(new_ptr);
+    }
     if (real_new_size > orig_size)
         jsonstats_increment_used_mem(real_new_size - orig_size);
     else if (real_new_size < orig_size)

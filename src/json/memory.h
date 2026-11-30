@@ -50,6 +50,10 @@ extern size_t (*memory_allocsize)(void *ptr);
 //
 extern size_t memory_usage();
 
+// The counter behind memory_usage(). Exposed so that the allocation fast path can update it directly.
+#include <atomic>
+extern std::atomic<size_t> totalMemoryUsage;
+
 //
 // Are traps enabled?
 //

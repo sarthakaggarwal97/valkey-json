@@ -156,6 +156,7 @@ class Selector {
             , insertPaths()
             , uniqueResultSet()
             , mode(READ)
+            , trackPath(false)
             , isRecursiveSearch(false)
             , error(JSONUTIL_SUCCESS)
     {}
@@ -286,6 +287,7 @@ class Selector {
      * Evaluate the path, which includes parsing and evaluating the path.
      */
     JsonUtilCode eval();
+    bool evalPlainDottedPath(const char *path);
     JsonUtilCode evalMember(JValue &m, const char *path_start);
     JsonUtilCode evalObjectMember(const StringViewHelper &member_name, JValue &val);
     JsonUtilCode evalArrayMember(int64_t idx);
@@ -347,7 +349,8 @@ class Selector {
     JsonUtilCode recursiveSearch(JValue &v, const char *p);
     void setError(const JsonUtilCode error_code) { error = error_code; }
     JsonUtilCode getError() const { return error; }
-    void escape_member_name_for_json_pointer(const std::string_view &member_name, std::ostringstream &oss);
+    void appendMemberToNodePath(const std::string_view &member_name);
+    void appendIndexToNodePath(const int64_t idx);
 
     JValue *root;          // the root value, aka the document
     JValue *node;          // current node (value) in the JSON tree
@@ -368,6 +371,7 @@ class Selector {
     jsn::vector<ValueInfo> uniqueResultSet;
 
     Mode mode;
+    bool trackPath;          // build nodePath? Only writes consume the paths.
     bool isRecursiveSearch;  // if we are doing a recursive search we do not wish to add new fields
     JsonUtilCode error;  // JSONUTIL_SUCCESS indicates no error
 };

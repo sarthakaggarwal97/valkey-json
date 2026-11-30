@@ -35,10 +35,13 @@
 #include "json/alloc.h"
 #include "json/rapidjson_includes.h"
 
+// One stateless allocator for every reply buffer, so that a buffer doesn't allocate its own.
+inline rapidjson::CrtAllocator replyBufferAllocator;
+
 class ReplyBuffer : public rapidjson::StringBuffer {
  public:
-    ReplyBuffer(ValkeyModuleCtx *_ctx, bool) : rapidjson::StringBuffer(), ctx(_ctx) {}
-    ReplyBuffer() : rapidjson::StringBuffer(), ctx(nullptr) {}
+    ReplyBuffer(ValkeyModuleCtx *_ctx, bool) : rapidjson::StringBuffer(&replyBufferAllocator), ctx(_ctx) {}
+    ReplyBuffer() : rapidjson::StringBuffer(&replyBufferAllocator), ctx(nullptr) {}
     void Initialize(ValkeyModuleCtx *_ctx, bool) { ctx = _ctx; }
     void Reply() { ValkeyModule_ReplyWithStringBuffer(ctx, GetString(), GetLength()); }
 

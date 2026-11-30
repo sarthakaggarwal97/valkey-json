@@ -2296,16 +2296,38 @@ private:
         }
     }
 
+    static const SizeType kSmallObjectScan = 16;    // DoFindMember: scan objects up to this size
+
     template <typename SourceAllocator>
     MemberIterator DoFindMember(const GenericValue<Encoding, SourceAllocator>& name) {
-        KeyTable_Handle h = keyTable->makeHandle(name.GetString(), name.GetStringLength());
-        MemberIterator i;
-        if (IsObjectHT()) {
-            i = DoFindMemberHT(h, false);
-        } else {
-            i = DoFindMemberVec(h);
+        if (!IsObjectHT() && data_.o.size <= kSmallObjectScan) {
+            // With only a few members, comparing the names directly is cheaper than a KeyTable lookup.
+            const Ch* str = name.GetString();
+            const SizeType len = name.GetStringLength();
+            const Member* members = GetMembersPointerVec();
+            for (SizeType i = 0; i < data_.o.size; ++i) {
+                if (members[i].name.GetStringLength() == len &&
+                    std::memcmp(members[i].name.GetString(), str, len) == 0) {
+                    return MemberIterator(this, i);
+                }
+            }
+            return MemberEnd();
         }
-        if (h) keyTable->destroyHandle(h);
+        if (IsObjectHT() && data_.o.capacity >= KeyTable_Handle::MAX_HASHCODE) {
+            // Very large hash tables need the full hash that is stored with the key, so hold a reference.
+            KeyTable_Handle h = keyTable->makeHandle(name.GetString(), name.GetStringLength());
+            MemberIterator i = DoFindMemberHT(h, false);
+            keyTable->destroyHandle(h);
+            return i;
+        }
+        //
+        // A member name that isn't in the KeyTable can't be in any object, and one that is can be
+        // found by comparing handles. Neither case needs to take (and give back) a reference.
+        //
+        KeyTable_Handle h = keyTable->findHandle(name.GetString(), name.GetStringLength());
+        if (!h) return MemberEnd();
+        MemberIterator i = IsObjectHT() ? DoFindMemberHT(h, false) : DoFindMemberVec(h);
+        h.Forget();
         return i;
     }
 
@@ -2403,7 +2425,6 @@ private:
             if (h == member->name)
                 break;
         }
-        keyTable->destroyHandle(h);
         trace("Found at index: " << member);
         return member;
     }
